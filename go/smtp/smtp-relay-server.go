@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -13,15 +14,16 @@ import (
 	"net/mail"
 	"net/smtp"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	ListenAddr     = ":25"                    // SMTP监听地址
-	TLSCertFile    = "server.crt"             // TLS证书文件
-	TLSKeyFile     = "server.key"             // TLS私钥文件
-	MaxMessageSize = 10 * 1024 * 1024         // 最大邮件大小 10MB
+	ListenAddr     = ":25"            // SMTP监听地址
+	TLSCertFile    = "server.crt"     // TLS证书文件
+	TLSKeyFile     = "server.key"     // TLS私钥文件
+	MaxMessageSize = 10 * 1024 * 1024 // 最大邮件大小 10MB
 	ReadTimeout    = 60 * time.Second
 	WriteTimeout   = 60 * time.Second
 )
@@ -32,6 +34,9 @@ type SMTPConfig struct {
 	TLSCertFile    string
 	TLSKeyFile     string
 	MaxMessageSize int64
+	HTTPPort       int    // HTTP服务端口，0 表示不启动
+	HTTPBind       string // HTTP服务监听地址，默认监听所有网卡
+	HTTPPassword   string // HTTP服务查看密码，为空表示不需要密码
 	// 转发配置
 	RelayHost     string // 转发SMTP服务器地址，如 smtp.gmail.com:587
 	RelayUser     string // 转发邮箱用户名
@@ -333,7 +338,7 @@ func (s *SMTPSession) relayMessage(message string) error {
 	forwardedMessage := s.addForwardHeaders(message)
 
 	// 连接到转发SMTP服务器
-	auth := smtp.PlainAuth("", s.config.RelayUser, s.config.RelayPassword, 
+	auth := smtp.PlainAuth("", s.config.RelayUser, s.config.RelayPassword,
 		strings.Split(s.config.RelayHost, ":")[0])
 
 	err := smtp.SendMail(
@@ -523,7 +528,7 @@ func (s *SMTPServer) Start() error {
 
 	fmt.Printf("SMTP服务器已启动，监听地址: %s\n", s.config.ListenAddr)
 	fmt.Printf("最大邮件大小: %d MB\n", s.config.MaxMessageSize/(1024*1024))
-	
+
 	if s.config.RelayHost != "" {
 		fmt.Printf("转发配置:\n")
 		fmt.Printf("  服务器: %s\n", s.config.RelayHost)
@@ -545,6 +550,110 @@ func (s *SMTPServer) Start() error {
 	}
 }
 
+// errHelp 用户请求显示帮助信息
+var errHelp = errors.New("help")
+
+// parseArgs 解析命令行参数，结果写入配置
+// 用法: smtp-relay-server [监听地址] [--http-port 端口] [--http-bind 地址] [--http-password 密码]
+// Why: 标准 flag 包遇到第一个非 flag 参数就停止解析，无法兼容既有的位置参数写法
+func parseArgs(args []string, config *SMTPConfig) error {
+	addrSet := false
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		switch {
+		case arg == "--http-port" || arg == "-http-port":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s 缺少端口号", arg)
+			}
+			i++
+			port, err := parsePort(args[i])
+			if err != nil {
+				return err
+			}
+			config.HTTPPort = port
+
+		case strings.HasPrefix(arg, "--http-port=") || strings.HasPrefix(arg, "-http-port="):
+			port, err := parsePort(arg[strings.Index(arg, "=")+1:])
+			if err != nil {
+				return err
+			}
+			config.HTTPPort = port
+
+		case arg == "--http-bind" || arg == "-http-bind":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s 缺少监听地址", arg)
+			}
+			i++
+			config.HTTPBind = args[i]
+
+		case strings.HasPrefix(arg, "--http-bind=") || strings.HasPrefix(arg, "-http-bind="):
+			config.HTTPBind = arg[strings.Index(arg, "=")+1:]
+
+		case arg == "--http-password" || arg == "-http-password":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s 缺少密码", arg)
+			}
+			i++
+			config.HTTPPassword = args[i]
+
+		case strings.HasPrefix(arg, "--http-password=") || strings.HasPrefix(arg, "-http-password="):
+			config.HTTPPassword = arg[strings.Index(arg, "=")+1:]
+
+		case arg == "-h" || arg == "--help":
+			return errHelp
+
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("未知参数 %q", arg)
+
+		default:
+			// 第一个位置参数作为 SMTP 监听地址
+			if !addrSet {
+				config.ListenAddr = arg
+				addrSet = true
+			}
+		}
+	}
+
+	return nil
+}
+
+// parsePort 解析端口号
+func parsePort(value string) (int, error) {
+	port, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("无效的端口号 %q", value)
+	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("端口号 %d 超出范围(1-65535)", port)
+	}
+	return port, nil
+}
+
+// printUsage 打印使用说明
+func printUsage() {
+	fmt.Println("Go SMTP Relay Server")
+	fmt.Println("====================")
+	fmt.Println("环境变量配置:")
+	fmt.Println("  SMTP_RELAY_HOST    - 转发SMTP服务器地址")
+	fmt.Println("  SMTP_RELAY_USER    - 转发邮箱用户名")
+	fmt.Println("  SMTP_RELAY_PASS    - 转发邮箱密码")
+	fmt.Println("  SMTP_RELAY_TO      - 目标转发邮箱地址")
+	fmt.Println()
+	fmt.Println("使用方法:")
+	fmt.Println("  smtp-relay-server [监听地址] [--http-port 端口] [--http-bind 地址] [--http-password 密码]")
+	fmt.Println("    监听地址         - SMTP监听地址，默认 :25")
+	fmt.Println("    --http-port      - 指定端口时启动HTTP服务，列出当前目录的 .eml 文件并提供下载")
+	fmt.Println("    --http-bind      - HTTP服务监听地址，如 127.0.0.1，默认监听所有网卡")
+	fmt.Println("    --http-password  - 查看邮件列表需要输入的密码，不指定则不需要密码")
+	fmt.Println()
+	fmt.Println("  1. 设置环境变量后启动服务器")
+	fmt.Println("  2. 配置邮件客户端发送邮件到此服务器")
+	fmt.Println("  3. 邮件将被自动转发到指定邮箱")
+	fmt.Println()
+}
+
 func main() {
 	// 配置
 	config := &SMTPConfig{
@@ -555,31 +664,37 @@ func main() {
 	}
 
 	// 从环境变量读取转发配置
-	config.RelayHost = os.Getenv("SMTP_RELAY_HOST")       // 如: smtp.gmail.com:587
-	config.RelayUser = os.Getenv("SMTP_RELAY_USER")       // 如: your-email@gmail.com
-	config.RelayPassword = os.Getenv("SMTP_RELAY_PASS")   // 邮箱密码或应用密码
-	config.RelayTo = os.Getenv("SMTP_RELAY_TO")           // 目标转发邮箱
+	config.RelayHost = os.Getenv("SMTP_RELAY_HOST")     // 如: smtp.gmail.com:587
+	config.RelayUser = os.Getenv("SMTP_RELAY_USER")     // 如: your-email@gmail.com
+	config.RelayPassword = os.Getenv("SMTP_RELAY_PASS") // 邮箱密码或应用密码
+	config.RelayTo = os.Getenv("SMTP_RELAY_TO")         // 目标转发邮箱
 
 	// 从命令行参数覆盖
-	if len(os.Args) > 1 {
-		config.ListenAddr = os.Args[1]
+	if err := parseArgs(os.Args[1:], config); err != nil {
+		if errors.Is(err, errHelp) {
+			printUsage()
+			os.Exit(0)
+		}
+		fmt.Printf("参数错误: %v\n", err)
+		os.Exit(1)
 	}
 
 	server := NewSMTPServer(config)
 
-	fmt.Println("Go SMTP Relay Server")
-	fmt.Println("====================")
-	fmt.Println("环境变量配置:")
-	fmt.Println("  SMTP_RELAY_HOST    - 转发SMTP服务器地址")
-	fmt.Println("  SMTP_RELAY_USER    - 转发邮箱用户名")
-	fmt.Println("  SMTP_RELAY_PASS    - 转发邮箱密码")
-	fmt.Println("  SMTP_RELAY_TO      - 目标转发邮箱地址")
-	fmt.Println()
-	fmt.Println("使用方法:")
-	fmt.Println("  1. 设置环境变量后启动服务器")
-	fmt.Println("  2. 配置邮件客户端发送邮件到此服务器")
-	fmt.Println("  3. 邮件将被自动转发到指定邮箱")
-	fmt.Println()
+	printUsage()
+
+	// 启动 HTTP 服务（邮件列表 + 下载）
+	if config.HTTPPort > 0 {
+		dir, err := os.Getwd()
+		if err != nil {
+			dir = "."
+		}
+		go func() {
+			if err := startHTTPServer(config.HTTPPort, config.HTTPBind, dir, config.HTTPPassword); err != nil {
+				fmt.Printf("HTTP服务启动失败: %v\n", err)
+			}
+		}()
+	}
 
 	if err := server.Start(); err != nil {
 		fmt.Printf("服务器启动失败: %v\n", err)
